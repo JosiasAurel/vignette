@@ -56,7 +56,7 @@ enum ShaderEffect: Int, CaseIterable, Identifiable, Sendable {
         case .coolNightDim: return "Gentle cool-tone reduction."
         case .orderedDither: return "Packed 4×4 Bayer posterize (moni-dz–style) on animated procedural color."
         case .glitchCool: return "Intermittent violent RGB‑split bursts — magenta / green / cyan slices at random screen locations."
-        case .filmGrain: return "Multi‑octave RGB grain centered on mid‑gray — texture without globally darkening the display."
+        case .filmGrain: return "Dense high-visibility film grain — fine speckle, organic clumping, and stronger desktop contrast."
         }
     }
 

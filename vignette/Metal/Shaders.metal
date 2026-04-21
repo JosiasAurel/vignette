@@ -6,7 +6,7 @@
 //  CRT presets (2–4) share one “CRT face” path: barrel + edge warping, glass falloff, chroma beams, scanlines, grille.
 //
 //  Dither: packed Bayer pattern after moni-dz (CC BY-NC-SA 4.0) — applied to procedural RGB only.
-//  Glitch: RGB split + Oklab glow inspired by kalgynirae (Ghostty passable glow) & Shadertoy CA demos — procedural, no framebuffer sampling.
+//  Glitch: procedural RGB-split burst rectangles — no framebuffer sampling.
 //
 
 #include <metal_stdlib>
@@ -129,98 +129,12 @@ constant uint kBayerPacked[4] = {
     0x0514u, 0xC4E6u, 0x3B19u, 0xF7D5u
 };
 
-// Neighbor offsets for Oklab glow (subset of kalgynirae Ghostty / Shadertoy-style list).
-constant float3 kGlowSamples[8] = {
-    float3(0.1693761725038636f, 0.9855514761735895f, 1.0f),
-    float3(-1.333070830962943f, 0.4721463328627773f, 0.7071067811865475f),
-    float3(-0.8464394909806497f, -1.51113870578065f, 0.5773502691896258f),
-    float3(1.554155680728463f, -1.2588090085709776f, 0.5f),
-    float3(1.681364377589461f, 1.4741145918052656f, 0.4472135954999579f),
-    float3(-1.2795157692199817f, 2.088741103228784f, 0.4082482904638631f),
-    float3(-2.4575847530631187f, -0.9799373355024756f, 0.3779644730092272f),
-    float3(0.5874641440200847f, -2.7667464429345077f, 0.35355339059327373f)
-};
-
 static float bayer_packed_threshold(int x, int y) {
     int ix = x & 3;
     int iy = y & 3;
     uint row = kBayerPacked[iy];
     uint nibble = (row >> (ix * 4)) & 0xFu;
     return float(nibble) * (1.0 / 16.0);
-}
-
-static float srgb_channel_to_linear(float x) {
-    if (x >= 0.04045f) {
-        return pow((x + 0.055f) / 1.055f, 2.4f);
-    }
-    return x / 12.92f;
-}
-
-static float linear_to_srgb_channel(float x) {
-    if (x >= 0.0031308f) {
-        return 1.055f * pow(x, 1.0f / 2.4f) - 0.055f;
-    }
-    return 12.92f * x;
-}
-
-/// Display sRGB [0,1] → Oklab (Björn Ottosson), for glow / perceptual grading.
-static float4 oklab_from_display_rgb(float4 rgb) {
-    float3 c = float3(srgb_channel_to_linear(rgb.r), srgb_channel_to_linear(rgb.g), srgb_channel_to_linear(rgb.b));
-    float l = 0.4122214708f * c.r + 0.5363325363f * c.g + 0.0514459929f * c.b;
-    float m = 0.2119034982f * c.r + 0.6806995451f * c.g + 0.1073969566f * c.b;
-    float s = 0.0883024619f * c.r + 0.2817188376f * c.g + 0.6299787005f * c.b;
-    float l_ = pow(l, 1.0f / 3.0f);
-    float m_ = pow(m, 1.0f / 3.0f);
-    float s_ = pow(s, 1.0f / 3.0f);
-    return float4(
-        0.2104542553f * l_ + 0.7936177850f * m_ - 0.0040720468f * s_,
-        1.9779984951f * l_ - 2.4285922050f * m_ + 0.4505937099f * s_,
-        0.0259040371f * l_ + 0.7827717662f * m_ - 0.8086757660f * s_,
-        rgb.a
-    );
-}
-
-static float4 display_rgb_from_oklab(float4 oklab) {
-    float3 c = oklab.rgb;
-    float l_ = c.r + 0.3963377774f * c.g + 0.2158037573f * c.b;
-    float m_ = c.r - 0.1055613458f * c.g - 0.0638541728f * c.b;
-    float s_ = c.r - 0.0894841775f * c.g - 1.2914855480f * c.b;
-    float l = l_ * l_ * l_;
-    float m = m_ * m_;
-    float s = s_ * s_;
-    float3 linear_srgb = float3(
-        4.0767416621f * l - 3.3077115913f * m + 0.2309699292f * s,
-        -1.2684380046f * l + 2.6097574011f * m - 0.3413193965f * s,
-        -0.0041960863f * l - 0.7034186147f * m + 1.7076147010f * s
-    );
-    return float4(
-        clamp(linear_to_srgb_channel(linear_srgb.r), 0.0f, 1.0f),
-        clamp(linear_to_srgb_channel(linear_srgb.g), 0.0f, 1.0f),
-        clamp(linear_to_srgb_channel(linear_srgb.b), 0.0f, 1.0f),
-        oklab.a
-    );
-}
-
-/// RGB split amount — product of sines (NickWest / Shadertoy-style variation), inspired by Ghostty passable glow path.
-static float glitch_rgb_offset_amount(float tm) {
-    float amount = 1.0f;
-    float p0 = 6.0f, p1 = 16.0f, p2 = 19.0f, p3 = 27.0f;
-    amount *= 1.0f + 0.5f * sin(tm * p0);
-    amount *= 1.0f + 0.5f * sin(tm * p1);
-    amount *= 1.0f + 0.5f * sin(tm * p2);
-    amount *= 1.0f + 0.5f * sin(tm * p3);
-    return amount * p3;
-}
-
-/// Full‑spectrum IQ cosine palette — covers the entire rainbow (no cool bias).
-/// `h` is a hue parameter; shifts give magenta / cyan / green / yellow / orange zones.
-static float3 glitch_palette(float h) {
-    float3 a = float3(0.55f, 0.50f, 0.55f);
-    float3 b = float3(0.50f, 0.55f, 0.50f);
-    float3 c = float3(1.00f, 1.00f, 1.00f);
-    float3 d = float3(0.00f, 0.33f, 0.67f);
-    float3 col = a + b * cos(6.28318f * (c * h + d));
-    return saturate(col);
 }
 
 /// A single "glitch event": a rectangular burst at a random screen location, fires briefly, then disappears.
@@ -476,50 +390,39 @@ fragment float4 vignette_fragment(
             alpha = I * vigA * accumA;
             break;
         }
-        case 9u: { // filmGrain — dense organic speckle; most pixels transparent, a fraction push bright/dark
-            ///
-            /// **Pitfall (fixed):** Averaging several `hash` samples into one value collapses the
-            /// distribution toward 0.5, so the signed value almost never reached the “tail”
-            /// smoothsteps — the overlay looked like nothing was happening. The **driver** for
-            /// whether a pixel is a speck must keep full [0, 1] variance (single hash per axis).
-            ///
-            /// Coarse octaves are applied as **mild multiplicative/ringing modulation** on top of
-            /// that, so you still get clumps without killing contrast.
-            ///
+        case 9u: { // filmGrain — high-visibility film grain for real desktop compositing
             float2 px = floor(uv0 * res) + float2(0.5f);
-            float2 tm = float2(t * 53.0f, t * 37.0f);
+            float2 tm = floor(float2(t * 34.0f, t * 29.0f));
 
-            /// Core: one uniform sample per display pixel (full [‑1, 1] spread).
-            float nCore = hash21(px + tm);
-            float v = nCore * 2.0f - 1.0f;
-            /// Coarse layers **multiply** the core sample (signed) — *never* `saturate` a signed
-            /// value (that would erase all dark grain by clamping negatives to 0).
-            float c1 = hash21(floor(px * 0.5f) + tm * 0.73f) * 2.0f - 1.0f;
-            float c2 = hash21(floor(px * 0.25f) + tm * 0.41f) * 2.0f - 1.0f;
-            float wobble = 0.90f + 0.10f * (c1 * c2);
-            v = clamp(v * wobble, -1.0f, 1.0f);
+            // Main signed luma grain. This is what decides whether a speck goes lighter or darker.
+            float g0 = hash21(px + tm) * 2.0f - 1.0f;
+            float g1 = hash21(px + tm + float2(9.31f, 21.77f)) * 2.0f - 1.0f;
+            float g2 = hash21(px + tm + float2(31.19f, 6.41f)) * 2.0f - 1.0f;
+            float mono = g0 * 0.72f + g1 * 0.20f + g2 * 0.08f;
 
-            /// Softer than a harsh power law so “mid” random values still develop visible speckles.
-            float vSharp = sign(v) * pow(max(abs(v), 1.0e-4f), 1.45f);
-            /// Intensity widens the band (low I = sparser, high I = denser) — so the slider is felt.
-            float k = 0.55f + 0.50f * I;
-            vSharp *= k;
+            // Clump / density map over larger areas so grain doesn't look evenly distributed.
+            float clump = hash21(floor(px * 0.18f) + tm * 0.11f);
+            float density = mix(0.78f, 1.28f, clump);
+            mono *= density;
 
-            const float darkThresh   = 0.10f;
-            const float brightThresh = 0.32f;
-            float darkAmt   = smoothstep(darkThresh,   darkThresh   + 0.32f, -vSharp);
-            float brightAmt = smoothstep(brightThresh, brightThresh + 0.22f,  vSharp);
+            // Sharpen grain so more specks push to visible extremes over desktop content.
+            float signedStrength = sign(mono) * pow(max(abs(mono), 1.0e-4f), 0.62f);
+            float mag = saturate(abs(signedStrength));
 
-            float3 darkSpeckle   = float3(0.04f, 0.04f, 0.06f);
-            float3 brightSpeckle = float3(1.00f, 0.98f, 0.94f);
+            // Small RGB decorrelation so shadows/highlights aren't pure monochrome.
+            float3 chroma = float3(g0, g1, g2) * 0.5f + 0.5f;
+            float3 brightCol = float3(1.00f, 0.99f, 0.96f) + (chroma - 0.5f) * float3(0.08f, 0.05f, 0.03f);
+            float3 darkCol   = float3(0.03f, 0.03f, 0.05f) + (chroma - 0.5f) * float3(0.02f, 0.02f, 0.05f);
+            color = (signedStrength >= 0.0f) ? brightCol : darkCol;
 
-            float speckA = saturate(darkAmt * 0.90f + brightAmt * 0.78f);
-            color = (brightAmt > 0.001f) ? brightSpeckle : darkSpeckle;
-            /// Small chroma noise on the dark speck (reference: subtle R/B in shadow grain).
-            color = mix(color, color * float3(0.90f, 0.95f, 1.12f), darkAmt * 0.35f);
-            /// Corners: slightly more grain; intensity already scales the driver.
-            speckA *= (0.90f + 0.10f * (1.0f - vigC));
-            alpha = I * vigA * speckA;
+            // The prior versions were too gentle for a transparent desktop overlay. This keeps a
+            // meaningful alpha floor and lets strong grains get much more opaque.
+            float alphaFloor = 0.06f + 0.06f * clump;
+            float alphaPeak = 0.28f + 0.44f * I;
+            float speckA = alphaFloor + alphaPeak * pow(mag, 0.78f);
+            speckA *= (0.94f + 0.06f * (1.0f - vigC));
+
+            alpha = vigA * saturate(speckA);
             break;
         }
         default: {

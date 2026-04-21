@@ -41,7 +41,10 @@ enum OverlayMetalPipeline {
         descriptor.colorAttachments[0].pixelFormat = pixelFormat
         let attachment = descriptor.colorAttachments[0]!
         attachment.isBlendingEnabled = true
-        attachment.sourceRGBBlendFactor = .sourceAlpha
+        /// Fragment output is premultiplied (`float4(color * alpha, alpha)`), so RGB must use
+        /// `.one` here. Using `.sourceAlpha` would multiply alpha a second time and make subtle
+        /// overlays like film grain nearly invisible (`color * alpha^2`).
+        attachment.sourceRGBBlendFactor = .one
         attachment.destinationRGBBlendFactor = .oneMinusSourceAlpha
         attachment.sourceAlphaBlendFactor = .one
         attachment.destinationAlphaBlendFactor = .oneMinusSourceAlpha
