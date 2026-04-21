@@ -122,6 +122,16 @@ static float hash21(float2 p) {
     return fract(sin(dot(p, float2(127.1, 311.7))) * 43758.5453123);
 }
 
+/// Per-pixel color noise in [0,1)³; every channel is mixed with time so the field **dances** (no static film).
+static float3 pseudoRandomColor(float2 st, float time) {
+    float t1 = time * 1.15;
+    float t2 = time * 0.93;
+    float t3 = time * 1.4;
+    float seed1 = sin(dot(st, float2(12.9898, 78.233)) + t1) * 43758.5453;
+    float seed2 = sin(dot(st + float2(time * 0.18, -time * 0.12), float2(37.112, 119.782)) + t2) * 19345.1234;
+    float seed3 = sin(dot(st - float2(time * 0.21, time * 0.16), float2(23.901, 47.901)) - t3) * 67890.9876;
+    return fract(float3(seed1, seed2, seed3));
+}
 
 // Packed 4×4 Bayer pattern (bit layout) — after moni-dz, CC BY-NC-SA 4.0
 // https://github.com/moni-dz — adapted for MSL (no texture; procedural “color” only).
@@ -390,39 +400,46 @@ fragment float4 vignette_fragment(
             alpha = I * vigA * accumA;
             break;
         }
-        case 9u: { // filmGrain — high-visibility film grain for real desktop compositing
-            float2 px = floor(uv0 * res) + float2(0.5f);
-            float2 tm = floor(float2(t * 34.0f, t * 29.0f));
+        case 9u: { // filmGrain — per-pixel PRNG, mono↔color mix; **no** floor/hash cells (avoids square tiles)
+            ///
+            /// Motion is **bounded** (Lissajous + extra sweep + wobble) only. Never add `* t` to pixel
+            /// coords: `sin(dot(st, k))` with huge |st| loses float32 precision, grain collapses to flat
+            /// / invisible. Sweeping is from periodic sines, not an unbounded linear slide.
+            ///
+            float2 px = uv0 * res;
+            float r = min(res.x, res.y);
+            /// Broad curved sweep.
+            float2 arc = r * 0.30f * float2(
+                sin(t * 0.44f) * cos(t * 0.12f) + 0.42f * sin(t * 0.18f),
+                cos(t * 0.39f) * sin(t * 0.10f) + 0.38f * cos(t * 0.20f)
+            );
+            /// Second, slower lobe — different periods so the path feels like it wanders and sweeps.
+            float2 drift = r * 0.34f * float2(
+                sin(t * 0.19f) * cos(t * 0.27f) + 0.28f * sin(t * 0.11f),
+                cos(t * 0.17f) * sin(t * 0.22f) + 0.26f * cos(t * 0.15f)
+            );
+            /// Finer jitter.
+            float2 wobble = float2(
+                sin(t * 1.08f + 0.6f) * 40.0f + sin(t * 0.25f) * 11.0f,
+                sin(t * 0.97f) * 38.0f + cos(t * 0.22f) * 9.0f
+            );
+            float2 st = px + arc + drift + wobble;
+            float3 raw = pseudoRandomColor(st, t);
+            float gray = (raw.r + raw.g + raw.b) * (1.0 / 3.0);
+            const float kColorBias = 0.32f; // 0=mono, 1=full RGB noise
+            float3 blended = mix(float3(gray), raw, kColorBias);
+            float3 cgrain = blended * 2.0f - 1.0f;
 
-            // Main signed luma grain. This is what decides whether a speck goes lighter or darker.
-            float g0 = hash21(px + tm) * 2.0f - 1.0f;
-            float g1 = hash21(px + tm + float2(9.31f, 21.77f)) * 2.0f - 1.0f;
-            float g2 = hash21(px + tm + float2(31.19f, 6.41f)) * 2.0f - 1.0f;
-            float mono = g0 * 0.72f + g1 * 0.20f + g2 * 0.08f;
+            const float lumaW = 0.52f;
 
-            // Clump / density map over larger areas so grain doesn't look evenly distributed.
-            float clump = hash21(floor(px * 0.18f) + tm * 0.11f);
-            float density = mix(0.78f, 1.28f, clump);
-            mono *= density;
-
-            // Sharpen grain so more specks push to visible extremes over desktop content.
-            float signedStrength = sign(mono) * pow(max(abs(mono), 1.0e-4f), 0.62f);
-            float mag = saturate(abs(signedStrength));
-
-            // Small RGB decorrelation so shadows/highlights aren't pure monochrome.
-            float3 chroma = float3(g0, g1, g2) * 0.5f + 0.5f;
-            float3 brightCol = float3(1.00f, 0.99f, 0.96f) + (chroma - 0.5f) * float3(0.08f, 0.05f, 0.03f);
-            float3 darkCol   = float3(0.03f, 0.03f, 0.05f) + (chroma - 0.5f) * float3(0.02f, 0.02f, 0.05f);
-            color = (signedStrength >= 0.0f) ? brightCol : darkCol;
-
-            // The prior versions were too gentle for a transparent desktop overlay. This keeps a
-            // meaningful alpha floor and lets strong grains get much more opaque.
-            float alphaFloor = 0.06f + 0.06f * clump;
-            float alphaPeak = 0.28f + 0.44f * I;
-            float speckA = alphaFloor + alphaPeak * pow(mag, 0.78f);
-            speckA *= (0.94f + 0.06f * (1.0f - vigC));
-
-            alpha = vigA * saturate(speckA);
+            const float kStrength = 0.52f;
+            /// Min factor must stay well above 0: premultiplied `0.5±ε` * tiny α is invisible.
+            float aMag = I * kStrength * lumaW * (0.36f + 0.64f * saturate(length(cgrain)));
+            aMag = saturate(aMag);
+            /// Near‑neutral 0.5 + signed offsets — premultiplied; alpha gates deviation so low noise
+            /// stays near‑transparent.
+            color = (0.5f + 0.5f * cgrain);
+            alpha = aMag;
             break;
         }
         default: {
