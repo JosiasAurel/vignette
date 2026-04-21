@@ -48,8 +48,11 @@ final class OverlayWindowManager: ObservableObject {
             .store(in: &cancellables)
 
         displayObserver = DisplayObserver { [weak self] in
-            /// `DisplayObserver` delivers on the main queue; no `Task` — avoids Swift 6 capture of `self` in a concurrent child.
-            self?.scheduleRebuildOverlays()
+            /// The handler is `@Sendable` / nonisolated even when the notification uses `queue: .main`.
+            /// Hop explicitly to the main executor so `scheduleRebuildOverlays()` is called on the main actor.
+            DispatchQueue.main.async { [weak self] in
+                self?.scheduleRebuildOverlays()
+            }
         }
 
         syncFromSettings()
